@@ -175,11 +175,11 @@ The GitHub script fetches a fixed public issue. The Groq script requires a valid
 - **Operational constraints:** GitHub requests are unauthenticated and subject to public API rate limits. Network and Groq availability are required.
 - **Dependency management:** dependencies are not recorded or pinned in `requirements.txt`, so reproducibility across environments is not yet addressed.
 
-## Resume-ready project entry
+## Technical feasibility demonstrated
 
 **GitHub Issue Intelligence Agent | Python, LangGraph, LangChain, Groq, Pydantic**
 
-> Built a graph-orchestrated GitHub issue triage POC that retrieves public issue data, classifies it with a Groq-hosted LLM, validates structured output with Pydantic, and routes low-confidence or incomplete assessments to a human-review status.
+> This POC demonstrates a technically feasible pattern for combining deterministic workflow control with bounded LLM inference: live public-issue retrieval, graph-based state transitions, structured model output, Pydantic validation, and confidence-based routing can work together in a dependable application workflow.
 
 Optional technical detail for a project description:
 
