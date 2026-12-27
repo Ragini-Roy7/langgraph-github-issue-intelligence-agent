@@ -1,104 +1,123 @@
-# GitHub Issue Triage
+# LangGraph GitHub Issue Intelligence Agent
 
-A command-line issue triage assistant built with LangGraph, LangChain, and Groq. It fetches a GitHub issue, classifies it with a language model, and routes uncertain results for human review.
+A focused, terminal-based proof of concept for turning a public GitHub issue into a structured, reviewable triage suggestion. The workflow combines **LangGraph** for explicit orchestration, **LangChain** for prompt-to-model composition, **Groq** for inference, and **Pydantic** for validating the model response.
 
-> **Important:** This project generates triage suggestions only. It does not create, edit, label, or close GitHub issues. Review model-generated results before acting on them.
+> **Safety and scope:** This project is read-only. It suggests a classification; it does not create, edit, label, assign, or close GitHub issues. Low-confidence or incomplete results are marked for human review, but the current CLI does not pause for approval or create a review task.
 
-## Contents
+## Why this project
 
-- [How it works](#how-it-works)
-- [Features](#features)
-- [Requirements](#requirements)
-- [Setup](#setup)
-- [Run the application](#run-the-application)
-- [Triage result](#triage-result)
-- [Project structure](#project-structure)
-- [Smoke checks](#smoke-checks)
-- [Security and limitations](#security-and-limitations)
-- [Troubleshooting](#troubleshooting)
+Issue triage is a useful example of where an LLM should be one bounded step in a controlled application workflow—not the owner of the entire process. This POC separates data retrieval, model classification, output validation, and deterministic routing so a reviewer can see what the system decided and why.
 
-## How it works
+It demonstrates:
 
-The main workflow is defined in `app/graph.py`:
+- **Graph-based orchestration:** a typed state moves through fetch, classify, and terminal routing nodes.
+- **Structured LLM output:** a Pydantic schema constrains categories, priorities, and confidence values.
+- **Human-in-the-loop routing:** a deterministic threshold and missing-information check flag uncertain results.
+- **External API integration:** issue data is retrieved from GitHub's REST API with timeouts and explicit fetch errors.
+- **Prompt and data boundaries:** the prompt instructs the model to use supplied issue evidence and not invent missing details; issue bodies are capped before inference.
 
-```text
-START
-  |
-  v
-Fetch GitHub issue
-  | fetch error                 | issue fetched
-  v                             v
- END                      Classify with Groq
-                                  |
-                      +-----------+-----------+
-                      |                       |
-           confidence < 0.65 or       confidence >= 0.65
-           missing information       and no missing information
-                      |                       |
-                      v                       v
-                Human review               Complete
+## Workflow
+
+```mermaid
+flowchart TD
+    A([START]) --> B[Fetch public GitHub issue]
+    B -->|Fetch error| Z([END with error])
+    B -->|Issue fetched| C[Classify with Groq]
+    C --> D{confidence < 0.65<br/>or missing information?}
+    D -->|Yes| E[Set status: needs_human_review]
+    D -->|No| F[Set status: completed]
+    E --> Z
+    F --> Z
 ```
 
-1. The application fetches a public issue using the GitHub REST API.
-2. The issue title, description, labels, and state are passed to the configured Groq model.
-3. The response is validated against a Pydantic schema.
-4. Results with confidence below `0.65`, or any reported missing information, are marked `needs_human_review`. Other results are marked `completed`.
+1. The CLI collects a repository owner, repository name, and issue number.
+2. `fetch_issue_node` calls the GitHub REST API and returns the issue title, body, state, labels, and URL. The body is truncated to **4,000 characters**.
+3. `classify_issue_node` builds a LangChain prompt and invokes the configured Groq chat model with JSON-mode structured output.
+4. Pydantic validates the result against `TriageResult`; the graph then routes on the returned confidence and missing-information list.
+5. The CLI prints the source issue, triage object, and final workflow status.
 
-The review route currently sets a status; it does not pause execution or provide an interactive approval step.
+The review route currently records a status and ends the graph. It is a review signal, not an interactive approval gate.
 
-## Features
+## Technology and design
 
-- LangGraph state machine with explicit fetch, classification, review, and completion nodes.
-- Structured triage output:
-  - **Category:** `bug`, `feature_request`, `documentation`, `question`, or `other`
-  - **Priority:** `critical`, `high`, `medium`, or `low`
-  - Summary and reasoning
-  - Suggested labels and missing information
-  - Model-estimated confidence from `0` to `1`
-- GitHub fetch errors are returned to the CLI instead of continuing with an incomplete issue.
-- Issue descriptions are limited to 4,000 characters before being sent to the model.
+| Component | Role in this project |
+| --- | --- |
+| **LangGraph** | Defines the `StateGraph`, node boundaries, conditional edges, and end states. |
+| **LangChain Core** | Composes `ChatPromptTemplate` with the model's structured-output runnable. |
+| **LangChain Groq** | Connects to Groq using `ChatGroq`. |
+| **Groq** | Hosts the configured `openai/gpt-oss-20b` model. |
+| **Pydantic** | Validates the model response, including enum values and confidence range. |
+| **HTTPX** | Fetches issue data from GitHub with a 10-second timeout. |
+| **python-dotenv** | Loads `GROQ_API_KEY` from the local `.env` file. |
 
-## Requirements
+The primary workflow is a **fixed, single-pass graph**, not a tool-calling agent loop. The graph determines which application step runs next; the LLM is only used for classification. The GitHub request is unauthenticated and intended for public issues.
 
-- Python 3.11 or newer
+## Triage contract
+
+`app/schemas.py` defines the `TriageResult` model. The response contains:
+
+| Field | Contract |
+| --- | --- |
+| `category` | `bug`, `feature_request`, `documentation`, `question`, or `other` |
+| `priority` | `critical`, `high`, `medium`, or `low` |
+| `summary` | Concise issue summary |
+| `reasoning` | Explanation for the selected category and priority |
+| `suggested_labels` | Proposed labels; suggestions only |
+| `missing_information` | Information needed to assess the issue |
+| `confidence` | Number from `0` to `1`; a model estimate, **not a calibrated probability** |
+
+For compatibility with model output, a string-valued `missing_information` is normalized to a one-item list (or an empty list if blank). The graph sets `needs_human_review` when confidence is below `0.65` **or** the list is non-empty; otherwise it sets `completed`. These statuses describe this run, not the issue's GitHub state.
+
+## Quick start
+
+### Prerequisites
+
+- Python **3.11+**
 - A [Groq API key](https://console.groq.com/keys)
-- Network access to the GitHub REST API and Groq API
+- Network access to `api.github.com` and Groq
 
-The core workflow uses LangGraph, LangChain Core, LangChain Groq, HTTPX, Pydantic, and python-dotenv. The repository does not currently provide a populated, pinned dependency manifest; the setup below installs these packages directly.
+The repository's `requirements.txt` is currently empty and dependencies are not pinned. Install the packages used by the main workflow explicitly:
 
-## Setup
+```bash
+python -m venv .venv
+```
 
-Run these commands from the repository root in PowerShell:
+Activate the environment:
 
-```powershell
-py -3 -m venv .venv
+```bash
+# macOS / Linux
+source .venv/bin/activate
+
+# Windows PowerShell
 .\.venv\Scripts\Activate.ps1
+```
+
+Install dependencies and configure the key:
+
+```bash
 python -m pip install --upgrade pip
 python -m pip install langgraph langchain-core langchain-groq httpx pydantic python-dotenv
-Copy-Item .env.example .env
 ```
 
-If PowerShell blocks virtual-environment activation, use the Python executable directly instead:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install langgraph langchain-core langchain-groq httpx pydantic python-dotenv
-```
-
-Edit `.env` and set your key:
+Copy `.env.example` to `.env`, then set the key:
 
 ```dotenv
 GROQ_API_KEY=your_groq_api_key
 ```
 
-Keep `.env` private. It is ignored by Git; do not commit API keys.
+For example, create the file with `cp .env.example .env` on macOS/Linux or `Copy-Item .env.example .env` in PowerShell, then replace the placeholder value.
 
-## Run the application
+Keep `.env` private; it is excluded by `.gitignore`. Never commit an API key.
 
-```powershell
+### Run
+
+From the repository root:
+
+```bash
 python main.py
 ```
 
-Enter the GitHub owner, repository name, and issue number when prompted. For example:
+Example inputs:
 
 ```text
 GitHub owner: langchain-ai
@@ -106,73 +125,74 @@ Repository name: langgraph
 Issue number: 1
 ```
 
-The CLI prints the issue title and URL, the structured triage result, and the final workflow status. A fetch failure is printed as a GitHub error.
+The program prints the issue title and URL, the validated triage fields, and either `needs_human_review` or `completed`. GitHub fetch failures are printed as errors. Model/configuration errors are not converted into successful-looking triage output.
 
-## Triage result
-
-The model returns the fields defined by `app/schemas.py`:
-
-| Field | Description |
-| --- | --- |
-| `category` | One supported issue category |
-| `priority` | One priority level |
-| `summary` | Concise issue summary |
-| `reasoning` | Explanation for the classification |
-| `suggested_labels` | Labels suggested by the model |
-| `missing_information` | Information needed to assess the issue |
-| `confidence` | Model-estimated confidence between 0 and 1; not a calibrated probability |
-
-The workflow status is `needs_human_review` or `completed`. It is separate from the issue's existing GitHub state.
-
-## Project structure
+## Repository map
 
 ```text
 .
 ├── app/
-│   ├── config.py          # Groq model configuration and API key loading
-│   ├── github_client.py   # GitHub issue REST API client
-│   ├── graph.py           # LangGraph workflow and routing
-│   ├── nodes.py           # Fetch, classify, review, and completion nodes
-│   ├── prompts.py         # Triage prompt
-│   ├── schemas.py         # Validated model output schema
-│   └── state.py           # Workflow state type
+│   ├── config.py                 # Loads GROQ_API_KEY and configures ChatGroq
+│   ├── github_client.py          # Public GitHub issue REST API client
+│   ├── graph.py                 # StateGraph, conditions, and graph compilation
+│   ├── nodes.py                 # Fetch, classify, review, and completion nodes
+│   ├── prompts.py               # Classification instructions and input template
+│   ├── schemas.py               # Pydantic TriageResult contract
+│   └── state.py                 # LangGraph TriageState TypedDict
 ├── scripts/
-│   └── smoke_test_groq.py # Manual Groq connectivity check
+│   └── smoke_test_groq.py        # Manual Groq connectivity/model smoke check
 ├── tests/
-│   └── test_github_client.py # Manual GitHub API smoke check
-├── .env.example           # Example environment configuration
-├── main.py                # CLI entry point
-├── demo.py                # Small LangGraph routing demo
-└── triage.py              # Separate experimental Google GenAI agent
+│   └── test_github_client.py     # Manual live GitHub API smoke check
+├── .env.example                  # Example environment variable
+├── requirements.txt              # Currently empty; dependencies are not pinned
+├── main.py                       # Interactive CLI for the primary graph
+├── demo.py                       # Small, separate LangGraph conditional-routing demo
+├── triage.py                     # Experimental Google GenAI/LangChain agent prototype
+├── triage.txt                    # Text copy of the experimental prototype
+└── import httpx.txt              # Scratch text artifact; not part of the main workflow
 ```
 
-The standalone `triage.py` prototype uses Google GenAI rather than the Groq-backed LangGraph workflow. It requires the optional `langchain` and `langchain-google-genai` packages and a `GOOGLE_API_KEY`.
+`main.py` is the entry point for the Groq-backed LangGraph application. `demo.py` is a standalone routing example. `triage.py` is a separate experiment using Google GenAI, not the primary application; it prompts for a Google API key and needs optional `langchain` and `langchain-google-genai` packages plus `GOOGLE_API_KEY`. The `.txt` artifacts are not imported by the main application.
 
 ## Smoke checks
 
-These are manual network checks, not a comprehensive automated test suite:
+These scripts make live network/API calls; they are manual smoke checks, not a pytest-based automated test suite:
 
-```powershell
+```bash
 python tests/test_github_client.py
 python scripts/smoke_test_groq.py
 ```
 
-The GitHub check fetches a fixed public issue. The Groq check requires `GROQ_API_KEY` and makes a model API call.
+The GitHub script fetches a fixed public issue. The Groq script requires a valid `GROQ_API_KEY` and sends a prompt to the configured model.
 
-## Security and limitations
+## Security, privacy, and current limitations
 
-- The GitHub client makes unauthenticated requests. It is intended for public issues and is subject to GitHub's unauthenticated API rate limits.
-- Issue content is sent to Groq for classification. Do not use this workflow with confidential or sensitive issue content unless that data handling is approved for your environment.
-- Model output may be incomplete or incorrect. Confidence is a model estimate, not a guarantee of correctness.
-- The application has no GitHub write integration, persistent state, web interface, or automated human-approval mechanism.
-- GitHub and model API calls require network access.
+- **Read-only integration:** the application has no GitHub write operations, authentication, or private-repository support.
+- **External data processing:** issue title, body, labels, and state are sent to Groq for classification. Do not submit confidential or sensitive issue data unless your organization's data-handling policy permits it.
+- **Model uncertainty:** Pydantic validates shape and bounds, not factual correctness. The confidence is generated by the model and is not calibrated.
+- **Human review is a flag only:** no approval UI, interrupt/resume flow, assignment, or notification is implemented.
+- **No persistence or service layer:** state is in-memory for a single CLI run; there is no database, API server, web UI, batch mode, or telemetry.
+- **Operational constraints:** GitHub requests are unauthenticated and subject to public API rate limits. Network and Groq availability are required.
+- **Dependency management:** dependencies are not recorded or pinned in `requirements.txt`, so reproducibility across environments is not yet addressed.
+
+## Resume-ready project entry
+
+**GitHub Issue Intelligence Agent | Python, LangGraph, LangChain, Groq, Pydantic**
+
+> Built a graph-orchestrated GitHub issue triage POC that retrieves public issue data, classifies it with a Groq-hosted LLM, validates structured output with Pydantic, and routes low-confidence or incomplete assessments to a human-review status.
+
+Optional technical detail for a project description:
+
+> Designed explicit fetch/classify/review/complete nodes and conditional routing in LangGraph; composed a prompt and Groq model with LangChain; enforced category, priority, and confidence constraints using a Pydantic schema.
+
+Keep claims aligned with the current implementation: this project produces triage recommendations but does not modify GitHub issues or implement a human approval workflow.
 
 ## Troubleshooting
 
-| Symptom | Check |
+| Symptom | What to check |
 | --- | --- |
-| `GROQ_API_KEY is missing from .env` | Confirm `.env` exists in the repository root and contains a valid `GROQ_API_KEY`. |
-| GitHub returns `404` | Verify the owner, repository, and issue number. Private issues are not accessible to this unauthenticated client. |
-| GitHub returns a rate-limit error | Wait for the unauthenticated API limit to reset, or add an approved authentication mechanism before using this app at higher volume. |
-| Status is `needs_human_review` | The model confidence is below `0.65`, or the model reported missing information. Review the issue and result manually. |
-| Groq smoke check fails | Verify the API key, network connectivity, and model availability in your Groq account. |
+| `GROQ_API_KEY is missing from .env` | Confirm `.env` exists at the repository root and contains a valid `GROQ_API_KEY`. |
+| GitHub API error | Check the owner, repository, issue number, public visibility, and current unauthenticated API rate limit. |
+| `Unable to connect to GitHub.` | Check network access to `api.github.com`. |
+| `needs_human_review` | The model returned confidence below `0.65` or listed missing information; inspect the result manually. |
+| Groq smoke check or classification fails | Check the key, network, account/model availability, and installed compatible dependencies. |
